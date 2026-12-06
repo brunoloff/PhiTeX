@@ -1677,6 +1677,7 @@ pub(crate) fn match_page_until(
     // it that are not a node's first)
     let mut orgs = vec![Org::NONE; g.codes.len()];
     for (gl, &o) in glyphs.iter().zip(&gorg) {
+        let parts = glyph_parts(g, ix, gl.code, o);
         let o = if o.node == NO_NODE {
             Org::NONE
         } else {
@@ -1686,13 +1687,23 @@ pub(crate) fn match_page_until(
             }
         };
         orgs[gl.code] = o;
-        for (x, c) in orgs.iter_mut().zip(&g.codes).skip(gl.code + 1) {
-            if c.kind == GLYPH && c.first {
-                break;
+        let mut k = 0;
+        for (x, c) in orgs.iter_mut().zip(&g.codes).skip(gl.code) {
+            if c.kind != GLYPH || (k > 0 && c.first) {
+                if c.kind == GLYPH {
+                    break;
+                }
+                continue;
             }
-            if c.kind == GLYPH {
-                *x = o;
-            }
+            *x = match &parts {
+                Some(p) => Org {
+                    from: p[k].0,
+                    to: p[k].1,
+                    ..o
+                },
+                None => o,
+            };
+            k += 1;
         }
     }
     Some(Matched {
@@ -1707,6 +1718,36 @@ pub(crate) fn match_page_until(
             .collect(),
         orgs,
     })
+}
+
+/// A native word's glyphs' own bytes, each its source character's, for
+/// the word whose first code is `first`, matched to `o` (node of `ix`):
+/// where the word reads left to right, has a glyph a character, and the
+/// source's characters in `o`'s range are as many (not a ligature, an
+/// `---` read as `—`, a reordering shaper's word). None otherwise: its
+/// glyphs keep the word's bytes. A place inside such a word is then the
+/// glyph's own, as a TFM font's characters are, while the word is still
+/// matched whole.
+fn glyph_parts(g: &PageGlyphs, ix: &Index, first: usize, o: Org) -> Option<Vec<(u32, u32)>> {
+    let c = &g.codes[first];
+    if o.node == NO_NODE || o.synth || c.lig_n < 2 || c.level % 2 == 1 {
+        return None;
+    }
+    let glyphs = 1 + g.codes[first + 1..]
+        .iter()
+        .take_while(|x| !(x.kind == GLYPH && x.first))
+        .filter(|x| x.kind == GLYPH)
+        .count();
+    if glyphs != usize::from(c.lig_n) {
+        return None;
+    }
+    let mut parts: Vec<(u32, u32)> = Vec::new();
+    for &(_, at, len) in &ix.nodes.get(o.node as usize)?.scan.cands {
+        if at >= o.from && at < o.to && parts.last().is_none_or(|p| p.0 != at) {
+            parts.push((at, at + len));
+        }
+    }
+    (parts.len() == glyphs).then_some(parts)
 }
 
 /// A matched page word's source words, (node, word): its first and its
@@ -3746,12 +3787,71 @@ mod tests {
     /// `g` placed, not synthesized, in the page's order of its glyphs.
     fn placed(g: &PageGlyphs, ix: &Index) -> Vec<(u32, u32)> {
         let m = match_page(g, ix);
-        m.orgs
+        (0..g.codes.len())
+            .filter(|&i| g.codes[i].first)
+            .map(|i| word_org(g, &m, i))
+            .filter(|o| o.node != NO_NODE && !o.synth)
+            .map(|o| (o.from, o.to))
+            .collect()
+    }
+
+    /// The origin of the node whose first code is `i`: its codes' bytes
+    /// together (a native word's glyphs each have their own).
+    fn word_org(g: &PageGlyphs, m: &Matched, i: usize) -> Org {
+        let mut o = m.orgs[i];
+        for (x, c) in m.orgs.iter().zip(&g.codes).skip(i + 1) {
+            if c.kind == GLYPH && c.first {
+                break;
+            }
+            if c.kind == GLYPH && x.node == o.node {
+                o.from = o.from.min(x.from);
+                o.to = o.to.max(x.to);
+            }
+        }
+        o
+    }
+
+    /// A left-to-right native word's glyphs each have their own source
+    /// character's bytes (a place inside the word is a glyph's), while the
+    /// word is matched whole; a word whose glyphs are not one a character
+    /// (a ligature) keeps the word's bytes on each.
+    #[test]
+    fn a_native_words_glyphs_have_their_own_bytes() {
+        let src = held("Words aus dem Buero, and ffi here.");
+        let ix = Index::update(
+            vec![Node {
+                raw: 1,
+                scan: Arc::new(scan(&src)),
+            }],
+            Arc::default(),
+        );
+        let (mut r, out) = Recorder::new();
+        natives(
+            &mut r,
+            &[("Words", 0), ("aus", 40 * 65536), ("dem", 70 * 65536)],
+            0,
+        );
+        // ("ffi" shown as one glyph: a ligature)
+        r.native(
+            0,
+            &"ffi".encode_utf16().collect::<Vec<_>>(),
+            &[(100 * 65536, 0, 5 * 65536)],
+            10 * 65536,
+        );
+        drop(r);
+        let g = out.lock().unwrap().take().unwrap();
+        let m = match_page(&g, &ix);
+        let bytes: Vec<&str> = m
+            .orgs
             .iter()
             .zip(&g.codes)
-            .filter(|(o, c)| c.first && o.node != NO_NODE && !o.synth)
-            .map(|(o, _)| (o.from, o.to))
-            .collect()
+            .filter(|(o, c)| c.kind == GLYPH && o.node != NO_NODE)
+            .map(|(o, _)| &src[o.from as usize..o.to as usize])
+            .collect();
+        assert_eq!(
+            bytes,
+            ["W", "o", "r", "d", "s", "a", "u", "s", "d", "e", "m", "ffi"]
+        );
     }
 
     /// Right-to-left text, shown by TeX--XeT's writer in the reverse of
@@ -3919,12 +4019,10 @@ mod tests {
         let m = match_page(&g, &ix);
         // (each native word, a node of its glyphs: its text, and where it
         // was placed: node, bytes)
-        let shown: Vec<(String, At)> = m
-            .orgs
-            .iter()
-            .zip(&g.codes)
-            .filter(|(_, c)| c.first)
-            .map(|(o, c)| {
+        let shown: Vec<(String, At)> = (0..g.codes.len())
+            .filter(|&i| g.codes[i].first)
+            .map(|i| {
+                let (c, o) = (&g.codes[i], word_org(&g, &m, i));
                 let t: String = g.chars(c).into_iter().collect();
                 let at = (o.node != NO_NODE && !o.synth).then(|| {
                     let raw = usize::try_from(m.nodes[o.node as usize].0).unwrap();
